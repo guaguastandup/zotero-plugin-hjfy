@@ -29,6 +29,32 @@ export class ArxivTranslationFactory {
   }
 
   /**
+   * 将附件/笔记解析为可翻译的父条目
+   * getAttachments() 只能在普通条目上调用，选中附件时需回退到父条目
+   */
+  static resolveTranslatableItem(item: Zotero.Item): Zotero.Item {
+    if (item.isRegularItem()) {
+      return item;
+    }
+
+    const parentItemID =
+      (item as any).parentItemID ?? (item as any).parentID ?? null;
+    if (!parentItemID) {
+      throw new Error("当前选中的是附件/笔记，且没有可用的父条目");
+    }
+
+    const parentItem = Zotero.Items.get(parentItemID) as Zotero.Item | false;
+    if (!parentItem || !parentItem.isRegularItem()) {
+      throw new Error("无法找到选中附件/笔记对应的父条目");
+    }
+
+    ztoolkit.log(
+      `选中的是附件/笔记，改用父条目: ${parentItem.getDisplayTitle()}`,
+    );
+    return parentItem;
+  }
+
+  /**
    * 翻译选中的条目
    */
   static async translateSelectedItems(items: Zotero.Item[]) {
@@ -37,8 +63,30 @@ export class ArxivTranslationFactory {
     );
     const progressLines: any[] = [];
 
+    const processedItemIDs = new Set<number>();
+
     for (let i = 0; i < items.length; i++) {
-      const item = items[i];
+      const selectedItem = items[i];
+      let item: Zotero.Item;
+      try {
+        item = this.resolveTranslatableItem(selectedItem);
+      } catch (error) {
+        const errorMessage =
+          error instanceof Error ? error.message : String(error);
+        progressWindow.createLine({
+          text: `❌ ${selectedItem.getDisplayTitle()}: ${errorMessage}`,
+          type: "error",
+          progress: 100,
+        });
+        continue;
+      }
+
+      // 同时选中父条目与其附件时，只处理一次
+      if (processedItemIDs.has(item.id)) {
+        continue;
+      }
+      processedItemIDs.add(item.id);
+
       const progressLine = progressWindow.createLine({
         text: `正在处理: ${item.getDisplayTitle()}`,
         type: "default",
@@ -74,6 +122,8 @@ export class ArxivTranslationFactory {
    * 翻译单个条目
    */
   static async translateSingleItem(item: Zotero.Item, _progressLine: any) {
+    item = this.resolveTranslatableItem(item);
+
     // 1. 尝试提取 arXiv ID（从多个来源）
     ztoolkit.log("正在解析 arXiv ID...");
     const arxivId = this.extractArxivIdFromItem(item);
@@ -444,6 +494,10 @@ export class ArxivTranslationFactory {
     item: Zotero.Item,
     filename: string,
   ): Zotero.Item | null {
+    if (!item.isRegularItem()) {
+      return null;
+    }
+
     const attachmentIDs = item.getAttachments();
 
     for (const attachmentID of attachmentIDs) {
@@ -507,9 +561,22 @@ export class ArxivTranslationFactory {
    */
   static async batchTranslate() {
     const items = ztoolkit.getGlobal("ZoteroPane").getSelectedItems();
-    const arxivItems = items.filter((item: Zotero.Item) =>
-      this.hasArxivDOI(item),
-    );
+    const seen = new Set<number>();
+    const arxivItems = items
+      .map((item: Zotero.Item) => {
+        try {
+          return this.resolveTranslatableItem(item);
+        } catch {
+          return null;
+        }
+      })
+      .filter((item: Zotero.Item | null): item is Zotero.Item => {
+        if (!item || !this.hasArxivDOI(item) || seen.has(item.id)) {
+          return false;
+        }
+        seen.add(item.id);
+        return true;
+      });
 
     if (arxivItems.length === 0) {
       new ztoolkit.ProgressWindow(getString("menuitem-label"))
